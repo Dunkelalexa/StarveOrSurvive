@@ -1,17 +1,16 @@
-using UnityEngine;
-
-public abstract class CreatureState 
+public abstract class CreatureState
 {
-    protected readonly Creature creature;   
+    protected readonly Creature creature;
+
     protected CreatureState(Creature creature)
     {
         this.creature = creature;
     }
-    public abstract Creature.State Id { get; }  //TODO: ID1 Maybe move the enum to this class?
+
+    public abstract Creature.State Id { get; }
 
     public virtual void Enter() { }
     public virtual void Exit() { }
+
     public abstract void Tick();
-
-
 }

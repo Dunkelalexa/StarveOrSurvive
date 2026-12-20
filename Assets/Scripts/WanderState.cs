@@ -1,12 +1,12 @@
-using System;
 using UnityEngine;
 
 public class WanderState : CreatureState
 {
-    private float nextwanderTime;
-    public WanderState(Creature creature) : base(creature) { }          //is empty cuz creature needs a wander constructor to be able to call the base creature
+    private float nextWanderTime;
 
-    public override Creature.State Id => Creature.State.IdleWander;  //TODO: ID1
+    public WanderState(Creature creature) : base(creature) { }
+
+    public override Creature.State Id => Creature.State.IdleWander;
 
     public override void Enter()
     {
@@ -14,13 +14,27 @@ public class WanderState : CreatureState
         PickNewDestination();
     }
 
-    private void PickNewDestination()
-    {
-        
-    }
-
     public override void Tick()
     {
-        if (creature.IsHungry && creature.) { }
+        if (creature.IsHungry && creature.SenseNearestFood(out IEdible food))
+        {
+            creature.SeekFood.SetTarget(food);
+            creature.ChangeState(creature.SeekFood);
+            return;
+        }
+
+        if (Time.time >= nextWanderTime || creature.HasReachedDestination)
+        {
+            PickNewDestination();
+        }
+    }
+
+    void PickNewDestination()
+    {
+        nextWanderTime = Time.time + creature.Species.WanderInterval;
+
+        Vector3 offset = Random.insideUnitSphere * creature.Species.WanderRadius;
+        offset.y = 0f;
+        creature.MoveTo(creature.transform.position + offset);
     }
 }

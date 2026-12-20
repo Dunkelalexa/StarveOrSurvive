@@ -1,17 +1,38 @@
-using System;
 using UnityEngine;
-using UnityEngine.InputSystem;
+using UnityEngine.Events;
 
 public class FoodSpawner : ClickSpawner
 {
-    [Header("Spawn Properties")]
-    [SerializeField] private GameObject foodPrefab;
-    [SerializeField] private float heightOffset = 1f;
-    
+    [Header("What to spawn")]
+    [SerializeField] private Food foodPrefab;
+    [SerializeField] private float heightOffset = 0.1f;
 
-    protected override void spawn(Vector3 point)
+    [Header("Limit")]
+    [Tooltip("How many foods can the player spawn per round")]
+    [SerializeField, Min(1)]private int maxFood = 20;
+
+    [Header("Events")]
+    public UnityEvent<Food> OnFoodSpawned;
+
+    private int foodCount;
+
+    public int MaxFood => maxFood;
+    public int FoodLeft => maxFood - foodCount;
+
+    protected override bool CanSpawn => FoodLeft>0;
+
+
+    protected override void Spawn(Vector3 groundPoint)
     {
-        Instantiate(foodPrefab, point + Vector3.up * heightOffset, Quaternion.identity);
+        if (foodPrefab == null)
+        {
+            Debug.LogWarning("Food prefab not assigned on FoodSpawner.", this);
+            return;
+        }
+
+        Food food = Instantiate(foodPrefab, groundPoint + Vector3.up * heightOffset, Quaternion.identity);
+        foodCount++;
+
+        OnFoodSpawned?.Invoke(food);
     }
-    
 }

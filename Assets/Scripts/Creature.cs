@@ -1,11 +1,10 @@
-using System;
+using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.Events;
-using UnityEngine.XR;
 
-[RequireComponent (typeof(NavMeshAgent))]
-
+[RequireComponent(typeof(NavMeshAgent))]
 public class Creature : MonoBehaviour
 {
     public enum State
@@ -15,278 +14,342 @@ public class Creature : MonoBehaviour
         Flee
     }
 
-    [SerializeField] private CreatureSpecies species;
+    private static readonly List<Creature> all = new List<Creature>();
+    public static IReadOnlyList<Creature> All => all;
 
-    public float hunger = 0f;
-    
-    [Header("World Generator")]
-    public WorldGenerator worldGenerator;
+    public static event System.Action<Creature> AnySpawned;
+    public static event System.Action<Creature> AnyDied;
 
+    public event System.Action<Creature, State> StateChanged;
 
-    //Internal State
-    private float _currentVisualScale = 1f;
+    [Header("Setup")]
+    [Tooltip("Only used if this creature is placed in the scene by hand.")]
+    [SerializeField] private CreatureSpecies defaultSpecies;
+    [Tooltip("The renderer that gets tinted. On a Mixamo model, pick the main body mesh (e.g. Alpha_Surface).")]
+    [SerializeField] private Renderer bodyRenderer;
+    [Tooltip("The object that grows when eating. On an animated model: the model child (the one with the Animator). Empty = scale the Body Renderer like before.")]
+    [SerializeField] private Transform modelRoot;
+    [SerializeField] private float fallDeathY = -10f;
 
-    private NavMeshAgent _agent;
-    private State currentState = State.IdleWander;
+    [Tooltip("If on, the creature dies when its hunger reaches Max Hunger.")]
+    [SerializeField] private bool canStarve = true;
+
+    [Header("Events")]
+    public UnityEvent<State> OnStateChanged;
+    public UnityEvent OnEat;
+    public UnityEvent OnStartFlee;
+    public UnityEvent OnStopFlee;
+    public UnityEvent OnDied;
+
+    private CreatureSpecies species;
+    private WorldGenerator world;
+    private NavMeshAgent agent;
+    private bool initialized;
+    private bool dead;
 
     private Color baseColor = Color.white;
+    private float moveSpeed;
+    private float hunger;
+    private float currentVisualScale = 1f;
+    private float displayedScale = 1f;
+    private Transform growthTarget;
+    private Vector3 growthBaseScale;
 
-    private float nextWanderTime;
-    private Transform currentFoodTarget;
-    private Transform currentThreatTarget;
+    private CreatureState currentState;
 
-    private Renderer bodyRenderer;
-    
-    //properties
+    private Coroutine eatRoutine;
+    private Coroutine growRoutine;
+
+    public WanderState Wander { get; private set; }
+    public SeekFoodState SeekFood { get; private set; }
+    public FleeState Flee { get; private set; }
+
     public CreatureSpecies Species => species;
-    public bool IsHungry => hunger >= species.HungerTresholdToSeekFood;
-    public bool HasReachedDestination => !_agent.pathPending && _agent.remainingDistance < 0.5f;
-    public State CurrentState => currentState != null ? currentState : State.IdleWander;   //TODO:Fix Later
-    public Hunger => hunger;
+    public State CurrentState => currentState != null ? currentState.Id : State.IdleWander;
+    public float Hunger => hunger;
+    public float HungerNormalized => species != null ? hunger / species.MaxHunger : 0f;
+    public float MoveSpeed => moveSpeed;
+    public bool IsHungry => hunger >= species.HungerThresholdToSeekFood;
+    public bool IsStarving => canStarve && species.MaxHunger > 0f && hunger >= species.MaxHunger;
+    public bool HasReachedDestination => !agent.pathPending && agent.remainingDistance < 0.5f;
+    public bool IsEating => eatRoutine != null;
 
-    private void Awake()
+    #region Unity lifecycle
+
+    void Awake()
     {
-        _agent = GetComponent<NavMeshAgent>();
-        bodyRenderer = GetComponent<Renderer>();
+        agent = GetComponent<NavMeshAgent>();
+
+        if (bodyRenderer == null)
+            bodyRenderer = GetComponentInChildren<Renderer>();
+
+        growthTarget = modelRoot != null ? modelRoot : (bodyRenderer != null ? bodyRenderer.transform : null);
+        if (growthTarget != null)
+            growthBaseScale = growthTarget.localScale;
+
+        Wander = new WanderState(this);
+        SeekFood = new SeekFoodState(this);
+        Flee = new FleeState(this);
     }
 
-    private void Start()
+    void Start()
     {
-        _agent.speed = species.MoveSpeed;   //telling what the speed will be
+        if (!initialized)
+        {
+            if (defaultSpecies == null)
+            {
+                Debug.LogError($"{name} has no species. Spawn it with a CreatureSpawner or set Default Species.", this);
+                enabled = false;
+                return;
+            }
+            Initialize(defaultSpecies, FindFirstObjectByType<WorldGenerator>());
+        }
 
-        _currentVisualScale = 1f;
-
-        ChangeState(State.IdleWander);
-        PickNewWanderDestination();
+        ChangeState(Wander);
     }
 
-    private void Update()
+    void Update()
     {
+        if (!agent.isOnNavMesh)
+            return;
+
+        if (IsOutOfBounds())
+        {
+            Kill();
+            return;
+        }
+
         UpdateHunger();
-        SenseThreats();
-        SenseFood();                        //is sensing for food all the time because is in the update
 
-        HandleState();
-    }
-
-    private void SenseThreats()
-    {
-        Collider[] hits = Physics.OverlapSphere(transform.position, species.ThreatDetecionRadius, species.ThreatLayer);
-
-        if (hits.Length > 0)
+        if (IsStarving)
         {
-            Transform closestThreat = null;
-            float closestDisT = Mathf.Infinity;
-
-            foreach (Collider hit in hits)
-            {
-                float dist = Vector3.Distance(transform.position, hit.transform.position);
-                if (dist < closestDisT)
-                {
-                    closestDisT = dist;
-                    closestThreat = hit.transform;
-                }
-            }
-
-            currentThreatTarget = closestThreat;
-            ChangeState(State.Flee);
+            Kill();
+            return;
         }
-        else
+
+        if (currentState != Flee && SenseNearestThreat(out _))
         {
-            if (currentState == State.Flee)
-            {
-                currentThreatTarget = null;
-                if (hunger >= species.HungerTresholdToSeekFood) ChangeState(State.SeekFood);
-                else ChangeState(State.IdleWander);
-            }
+            StopEating();
+            ChangeState(Flee);
+        }
+
+        if (IsEating)
+            return;
+
+        currentState.Tick();
+    }
+
+    #endregion
+
+    #region Public API - used by spawner and by the states
+
+    public void Initialize(CreatureSpecies species, WorldGenerator world)
+    {
+        this.species = species;
+        this.world = world;
+
+        moveSpeed = Random.Range(species.MinSpeed, species.MaxSpeed);
+        agent.speed = moveSpeed;
+
+        hunger = 0f;
+        currentVisualScale = 1f;
+
+        baseColor = species.ColorRange.Evaluate(Random.value);
+        ApplyTint(Color.white);
+
+        if (!initialized)
+        {
+            all.Add(this);
+            AnySpawned?.Invoke(this);
+        }
+        initialized = true;
+    }
+
+    public void ChangeState(CreatureState newState)
+    {
+        if (newState == currentState) return;
+
+        currentState?.Exit();
+        currentState = newState;
+        currentState.Enter();
+
+        OnStateChanged?.Invoke(currentState.Id);
+        StateChanged?.Invoke(this, currentState.Id);
+    }
+
+    public void MoveTo(Vector3 target)
+    {
+        if (!agent.enabled) return;
+
+        if (NavMesh.SamplePosition(target, out NavMeshHit hit, species.WanderRadius, NavMesh.AllAreas))
+        {
+            agent.SetDestination(hit.position);
         }
     }
 
-    private void UpdateHunger()
-    {
-        hunger += species.HungerIncreasePerSecond + Time.deltaTime;
-        hunger = Mathf.Clamp(hunger, 0f, 1000f);
-    }
-
-    private bool SenseNearestFood(out IEdible nearest)
+    public bool SenseNearestFood(out IEdible nearest)
     {
         nearest = null;
-        float closestDistance = Mathf.Infinity;
+        float bestDistSqr = Mathf.Infinity;
 
-        Collider[] hits = Physics.OverlapSphere(transform.position, species.FoodDetecionRadius, species.FoodLayer);
+        Collider[] hits = Physics.OverlapSphere(transform.position, species.FoodDetectionRadius, species.FoodLayer);
         foreach (Collider hit in hits)
         {
+            if (!hit.TryGetComponent(out IEdible edible) || !edible.IsAvailable)
+                continue;
 
-        }
-    }
-
-    private void SenseFood()
-    {
-        if (currentState == State.Flee) return;         //checks that we are not fleeing
-
-        if (hunger < species.HungerTresholdToSeekFood)
-        {
-            if (currentState != State.IdleWander) ChangeState(State.IdleWander);   //if the creature is not hungry it will go the idle state
-            return;
-        }
-
-        if (currentState == State.SeekFood && currentFoodTarget != null) return;  //if the creature is hungry and already found food
-
-        Collider[] hits = Physics.OverlapSphere(transform.position, species.FoodDetecionRadius, species.FoodLayer);         //puts everything that is inside the sphere that has a collider and the foodlayer in the array 
-        if (hits.Length == 0) 
-        {
-            ChangeState(State.IdleWander);
-            currentFoodTarget = null;
-            return;
-        }
-
-        Transform closestFood = null;
-        float closestDisT = Mathf.Infinity;
-
-        foreach (Collider hit in hits)
-        {
-            float dist = Vector3.Distance(transform.position, hit.transform.position);
-            if (dist < closestDisT)
+            float distSqr = (edible.Position - transform.position).sqrMagnitude;
+            if (distSqr < bestDistSqr)
             {
-                closestDisT = dist;
-                closestFood = hit.transform;
+                bestDistSqr = distSqr;
+                nearest = edible;
             }
         }
 
-        currentFoodTarget = closestFood;
-
-        if (currentFoodTarget != null) 
-        {
-            ChangeState(State.SeekFood);
-            return;
-        }
+        return nearest != null;
     }
 
-    private void HandleState()
+    public bool SenseNearestThreat(out Transform nearest)
     {
-        switch(currentState)
-        {
-            case State.IdleWander:
-                HandleIdleWander();
-                break;
-            case State.SeekFood:
-                HandleSeekFood();
-                break;
-            case State.Flee:
-                HandleFlee();
-                break;
-        }
-    }
+        nearest = null;
+        float bestDistSqr = Mathf.Infinity;
 
-
-    private void HandleSeekFood()
-    {
-        if (currentFoodTarget == null) 
+        Collider[] hits = Physics.OverlapSphere(transform.position, species.ThreatDetectionRadius, species.ThreatLayer);
+        foreach (Collider hit in hits)
         {
-            ChangeState(State.IdleWander);
-            return;
+            float distSqr = (hit.transform.position - transform.position).sqrMagnitude;
+            if (distSqr < bestDistSqr)
+            {
+                bestDistSqr = distSqr;
+                nearest = hit.transform;
+            }
         }
 
-        SetDestinationOnNavMesh(currentFoodTarget.position);
-
-        float dist =  Vector3.Distance(transform.position, currentFoodTarget.transform.position);
-        if (dist <= species.EatDistance) 
-            EatFood(currentFoodTarget.gameObject);
+        return nearest != null;
     }
 
-    private void EatFood(GameObject food)
+    public void StartEating(IEdible food)
     {
-        hunger = species.HungerWhenFull;
-        //TODO: Food eating Events
-
-        Destroy(food);
-        currentFoodTarget = null;
-
-        _currentVisualScale = Mathf.Min(species.MaxVisualScale, _currentVisualScale + species.SizeIncreasePerFood);
-        transform.localScale = Vector3.one * _currentVisualScale;
-
-        if (hunger >= species.HungerTresholdToSeekFood) ChangeState(State.SeekFood);
-        else ChangeState(State.IdleWander);
+        if (IsEating) return;
+        eatRoutine = StartCoroutine(EatRoutine(food));
     }
 
-    private void HandleFlee()
+    public void StopEating()
     {
-        float distToThreat = Vector3.Distance(transform.position, currentThreatTarget.position);
-        if(distToThreat < species.ThreatDetecionRadius)
+        if (eatRoutine == null) return;
+
+        StopCoroutine(eatRoutine);
+        eatRoutine = null;
+        agent.isStopped = false;
+    }
+
+    IEnumerator EatRoutine(IEdible food)
+    {
+        agent.isStopped = true;
+
+        float nutrition = food.Consume();
+        hunger = Mathf.Max(0f, hunger - nutrition);
+        OnEat?.Invoke();
+
+        currentVisualScale = Mathf.Min(species.MaxVisualScale, currentVisualScale + species.SizeIncreasePerFood);
+        GrowTo(currentVisualScale);
+
+        yield return new WaitForSeconds(species.EatDuration);
+
+        agent.isStopped = false;
+        eatRoutine = null;
+        ChangeState(Wander);
+    }
+
+    void GrowTo(float targetScale)
+    {
+        if (growthTarget == null) return;
+
+        if (growRoutine != null) StopCoroutine(growRoutine);
+        growRoutine = StartCoroutine(GrowRoutine(targetScale));
+    }
+
+    IEnumerator GrowRoutine(float targetScale)
+    {
+        float startScale = displayedScale;
+        float elapsed = 0f;
+
+        while (elapsed < species.GrowDuration)
         {
-            Vector3 dirAway = (transform.position - currentThreatTarget.position).normalized;
-            Vector3 FleeTarget = transform.position + dirAway * species.FleeDistance;
-            SetDestinationOnNavMesh(FleeTarget);
-        } else
-        {
-            currentThreatTarget = null;
-            if (hunger >= species.HungerTresholdToSeekFood) ChangeState(State.SeekFood);
-            else ChangeState(State.IdleWander);
+            elapsed += Time.deltaTime;
+            float t = elapsed / species.GrowDuration;
+            displayedScale = Mathf.Lerp(startScale, targetScale, t);
+            growthTarget.localScale = growthBaseScale * displayedScale;
+            yield return null;
         }
-    }
-    private void HandleIdleWander()
-    {
-        if (Time.time >= nextWanderTime || _agent.remainingDistance < 0.5f)
-            PickNewWanderDestination();
-    }
 
-    private void PickNewWanderDestination()
-    {
-        nextWanderTime = Time.time + species.WanderInterval;
-
-        Vector3 randomDir = UnityEngine.Random.insideUnitSphere * species.WanderRadius;             //asking for a random point in the sphere
-        randomDir.y = 0f;
-        Vector3 target = transform.position + randomDir;                                    //this the endpoint
-
-        SetDestinationOnNavMesh(target);
+        displayedScale = targetScale;
+        growthTarget.localScale = growthBaseScale * displayedScale;
+        growRoutine = null;
     }
 
-    void SetDestinationOnNavMesh(Vector3 target)
+    public void Kill()
     {
-        if (!_agent.enabled) return;
+        if (dead) return;
+        dead = true;
 
-        if(NavMesh.SamplePosition(target, out NavMeshHit hit, species.wanderRadius, NavMesh.AllAreas))  //is checking if the point(target)touch the navmesh
-        {
-            _agent.speed = species.MoveSpeed;
-            _agent.SetDestination(hit.position);
-        }
+        all.Remove(this);
+
+        OnDied?.Invoke();
+        AnyDied?.Invoke(this);
+
+        Destroy(gameObject);
     }
 
-
-    private void ChangeState(State newState)            //changed the name of IdleWander to newState
+    void OnDestroy()
     {
-        if (currentState == newState) return;
+        all.Remove(this);
+    }
 
-        currentState = newState;
-        //TODO: Add event invoke
-
-        switch (currentState)
-        {
-            case State.IdleWander:
-                ApplyTint(species.IdleTint);
-                break;
-            case State.SeekFood:
-                ApplyTint(species.SeekTint);
-                break;
-            case State.Flee:
-                ApplyTint(species.FleeTint);
-                break;
-        }
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void ResetStatics()
+    {
+        all.Clear();
+        AnySpawned = null;
+        AnyDied = null;
     }
 
     public void ApplyTint(Color tint)
     {
-        Material mat = bodyRenderer.material;
+        if (bodyRenderer == null) return;
+
         Color final = baseColor * tint;
         final.a = 1f;
-        mat.color = final;
+        bodyRenderer.material.color = final;
     }
 
-    private void OnDrawGizmosSelected()
+    #endregion
+
+    #region Internals
+
+    void UpdateHunger()
     {
-        Gizmos.color = Color.green;
-        Gizmos.DrawWireSphere(transform.position, species.FoodDetecionRadius);
-        
-
+        hunger += species.HungerIncreasePerSecond * Time.deltaTime;
+        hunger = Mathf.Clamp(hunger, 0f, species.MaxHunger);
     }
+
+    bool IsOutOfBounds()
+    {
+        if (world != null && !world.Contains(transform.position)) return true;
+        return transform.position.y < fallDeathY;
+    }
+
+    void OnDrawGizmosSelected()
+    {
+        CreatureSpecies s = species != null ? species : defaultSpecies;
+        if (s == null) return;
+
+        Gizmos.color = Color.green;
+        Gizmos.DrawWireSphere(transform.position, s.FoodDetectionRadius);
+
+        Gizmos.color = Color.red;
+        Gizmos.DrawWireSphere(transform.position, s.ThreatDetectionRadius);
+    }
+
+    #endregion
 }

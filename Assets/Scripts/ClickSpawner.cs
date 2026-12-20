@@ -1,5 +1,6 @@
-using System;
+using System.Collections;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 
 public abstract class ClickSpawner : MonoBehaviour
@@ -13,41 +14,83 @@ public abstract class ClickSpawner : MonoBehaviour
     [SerializeField] private LayerMask groundMask;
     [SerializeField] private float maxRayDistance = 500f;
 
+    [Header("Hold to repeat")]
+    [Tooltip("Keep spawning while the button is held.")]
+    [SerializeField] private bool repeatWhileHeld = false;
+    [SerializeField, Min(0.02f)] private float repeatInterval = 0.15f;
+
+    private Coroutine repeatRoutine;
+
+    protected virtual bool CanSpawn => true;
+
     protected virtual void OnEnable()
     {
+        if (spawnAction == null || pointAction == null)
+        {
+            Debug.LogError($"{GetType().Name}: assign the Spawn and Point actions in the Inspector.", this);
+            enabled = false;
+            return;
+        }
+
         spawnAction.action.Enable();
         pointAction.action.Enable();
     }
-    
+
     protected virtual void Update()
     {
-        if (spawnAction.action.WasPressedThisFrame())
+        if (!spawnAction.action.WasPressedThisFrame())
+            return;
+
+        if (repeatWhileHeld)
+        {
+            if (repeatRoutine != null) StopCoroutine(repeatRoutine);
+            repeatRoutine = StartCoroutine(RepeatWhileHeld());
+        }
+        else
         {
             TrySpawnAtPointer();
         }
     }
 
-    protected void TrySpawnAtPointer()
+    IEnumerator RepeatWhileHeld()
     {
-        if (TryGetPointerGroundHit(out RaycastHit hit))
+        while (spawnAction.action.IsPressed())
         {
-            spawn(hit.point);
+            TrySpawnAtPointer();
+            yield return new WaitForSeconds(repeatInterval);
         }
+        repeatRoutine = null;
     }
 
+    protected bool IsPointerOverUI()
+    {
+        return EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+    }
+
+    protected void TrySpawnAtPointer()
+    {
+        if (IsPointerOverUI())
+            return;
+
+        if (CanSpawn && TryGetPointerGroundHit(out RaycastHit hit))
+        {
+            Spawn(hit.point);
+        }
+    }
 
     protected bool TryGetPointerGroundHit(out RaycastHit hit)
     {
-        Camera cam = Camera.main;
-        if(cam == null)
+        Camera cam = mainCamera != null ? mainCamera : Camera.main;
+        if (cam == null)
         {
+            Debug.LogWarning("No camera assigned and no Camera.main found.");
             hit = default;
             return false;
         }
+
         Ray ray = cam.ScreenPointToRay(pointAction.action.ReadValue<Vector2>());
         return Physics.Raycast(ray, out hit, maxRayDistance, groundMask);
-        
     }
-    protected abstract void spawn(Vector3 point);
-  
+
+    protected abstract void Spawn(Vector3 groundPoint);
 }

@@ -2,10 +2,17 @@ using UnityEngine;
 
 public class CubeData : MonoBehaviour
 {
-    public int x;
-    public int y;
-    public int z;
+    public enum Type { Land, Water }
 
-    public enum Type { Land, Water };     //we use enum to have variation of ints used as categories
-    public Type terrainType;
+    [SerializeField] private Vector3Int gridPosition;
+    [SerializeField] private Type terrainType;
+
+    public Vector3Int GridPosition => gridPosition;
+    public Type TerrainType => terrainType;
+
+    public void Init(Vector3Int position, Type type)
+    {
+        gridPosition = position;
+        terrainType = type;
+    }
 }
